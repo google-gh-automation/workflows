@@ -16,3 +16,13 @@ scope:
       - 'workflows'
     permissions:
       contents: 'write'
+  sync-staging:
+    rule:
+      if: |-
+        assertion.job_workflow_ref == 'google-gh-automation/workflows/.github/workflows/sync_staging.yml@refs/heads/main' &&
+        assertion.ref == 'refs/heads/main' &&
+        (assertion.event_name == 'push' || assertion.event_name == 'workflow_dispatch')
+    repositories:
+      - 'workflows'
+    permissions:
+      contents: 'write'
