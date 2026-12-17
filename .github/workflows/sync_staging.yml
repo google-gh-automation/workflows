@@ -1,0 +1,113 @@
+name: 'Sync Staging from Main'
+
+on:
+  push:
+    branches:
+      - 'main'
+  workflow_dispatch:
+
+concurrency:
+  group: '${{ github.workflow }}'
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync-staging:
+    if: github.ref == 'refs/heads/main'
+    runs-on: 'ubuntu-latest'
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+    steps:
+      - name: 'Checkout main commit'
+        uses: 'actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10' # ratchet:actions/checkout@v6.0.3
+        with:
+          ref: '${{ github.sha }}'
+          fetch-depth: 1
+          persist-credentials: false
+
+      - id: 'compare'
+        name: 'Compare main and staging trees'
+        shell: 'bash'
+        env:
+          GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+          MAIN_SHA: '${{ github.sha }}'
+        run: |
+          set -euo pipefail
+
+          auth_token="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          printf '::add-mask::%s\n' "${auth_token}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_token}" \
+            git -c protocol.version=2 fetch --no-tags --depth=1 origin refs/heads/staging
+
+          staging_sha="$(git rev-parse FETCH_HEAD)"
+          if [[ "${staging_sha}" == "${MAIN_SHA}" ]]; then
+            echo "staging is already at ${MAIN_SHA}; nothing to sync."
+            echo "needs-sync=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          main_tree="$(git rev-parse "${MAIN_SHA}^{tree}")"
+          staging_tree="$(git rev-parse "${staging_sha}^{tree}")"
+          if [[ "${staging_tree}" != "${main_tree}" ]]; then
+            echo "::error::Refusing to reset staging (${staging_sha}) to main (${MAIN_SHA}) because their trees differ. staging likely contains unpromoted commits or main received a direct change; reconcile the branches manually and re-run this workflow."
+            git diff-tree -r --stat "${main_tree}" "${staging_tree}"
+            exit 1
+          fi
+
+          echo "Trees match (${main_tree}); staging (${staging_sha}) can be reset to main (${MAIN_SHA})."
+          echo "needs-sync=true" >> "${GITHUB_OUTPUT}"
+          echo "staging-sha=${staging_sha}" >> "${GITHUB_OUTPUT}"
+
+      - id: 'auth'
+        if: steps.compare.outputs.needs-sync == 'true'
+        name: 'Authenticate to Google Cloud'
+        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # ratchet:google-github-actions/auth@v3
+        with:
+          create_credentials_file: false
+          export_environment_variables: false
+          workload_identity_provider: '${{ vars.TOKEN_MINTER_WIF_PROVIDER }}'
+          service_account: '${{ vars.TOKEN_MINTER_WIF_SERVICE_ACCOUNT }}'
+          token_format: 'id_token'
+          id_token_audience: '${{ vars.TOKEN_MINTER_SERVICE_AUDIENCE }}'
+          id_token_include_email: true
+
+      - id: 'mint-token'
+        if: steps.compare.outputs.needs-sync == 'true'
+        name: 'Mint Token'
+        uses: 'abcxyz/github-token-minter/.github/actions/minty@6ec95c40b5f558c0848997fcb27ccb06e31e7172' # ratchet:abcxyz/github-token-minter/.github/actions/minty@main
+        with:
+          id_token: '${{ steps.auth.outputs.id_token }}'
+          service_url: '${{ vars.TOKEN_MINTER_SERVICE_URL }}'
+          requested_permissions: |-
+            {
+              "scope": "sync-staging",
+              "repositories": ["${{ github.event.repository.name }}"],
+              "permissions": {
+                "contents": "write"
+              }
+            }
+
+      - if: steps.compare.outputs.needs-sync == 'true'
+        name: 'Reset staging to main'
+        shell: 'bash'
+        env:
+          MAIN_SHA: '${{ github.sha }}'
+          MINTED_TOKEN: '${{ steps.mint-token.outputs.token }}'
+          STAGING_SHA: '${{ steps.compare.outputs.staging-sha }}'
+        run: |
+          set -euo pipefail
+
+          # Use --force-with-lease for an atomic compare-and-swap so a commit
+          # merged to staging after the tree check cannot be overwritten.
+          auth_token="$(printf 'x-access-token:%s' "${MINTED_TOKEN}" | base64 -w0)"
+          printf '::add-mask::%s\n' "${auth_token}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_token}" \
+            git -c protocol.version=2 push \
+              --force-with-lease="refs/heads/staging:${STAGING_SHA}" \
+              origin "${MAIN_SHA}:refs/heads/staging"
